@@ -101,6 +101,25 @@ def _read_json(path: Path) -> Dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _redact_string(value: str) -> str:
+    # Keep local absolute paths out of shared artifacts: the repo is public
+    # and path leakage contradicts the "public-safe" redaction pass.
+    home = str(Path.home())
+    if value.startswith(home):
+        return "~" + value[len(home):]
+    return value
+
+
+def _redact_payload(payload: object) -> object:
+    if isinstance(payload, dict):
+        return {key: _redact_payload(value) for key, value in payload.items()}
+    if isinstance(payload, list):
+        return [_redact_payload(value) for value in payload]
+    if isinstance(payload, str):
+        return _redact_string(payload)
+    return payload
+
+
 def inspect_inputs() -> Dict[str, object]:
     from .gleif_level1 import resolve_level1_input
     from .gleif_level2 import resolve_level2_input, resolve_repex_input
@@ -132,11 +151,11 @@ def inspect_inputs() -> Dict[str, object]:
             continue
         info[key] = detect_file_type(path)
 
-    return {
+    return _redact_payload({
         "timestamp_utc": utc_now_iso(),
         "config_path": str(SETTINGS.config_path) if SETTINGS.config_path else None,
         "inputs": info,
-    }
+    })
 
 
 def build_data_quality_report(preprocess_stats: Optional[Dict[str, object]] = None) -> Dict[str, object]:
@@ -202,13 +221,15 @@ def build_run_manifest(
     level2_stats: Optional[Dict[str, object]] = None,
     outputs: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
-    current = _read_json(SETTINGS.run_manifest_path)
     preprocess_stats = _read_json(SETTINGS.preprocess_stats_path)
 
     level1 = level1_stats or preprocess_stats.get("level1", {})
     level2 = level2_stats or preprocess_stats.get("level2", {})
 
-    merged_outputs: Dict[str, str] = dict(current.get("outputs", {}))
+    # Rebuild the outputs map from what exists on disk now instead of merging
+    # the previous manifest: merged entries can outlive the files they name
+    # and make the manifest claim outputs the latest run never produced.
+    outputs_fresh: Dict[str, str] = {}
     for candidate in [
         SETTINGS.level1_csv_path,
         SETTINGS.level2_csv_path,
@@ -219,9 +240,9 @@ def build_run_manifest(
         SETTINGS.match_diagnostics_path,
     ]:
         if candidate.exists():
-            merged_outputs[candidate.name] = str(candidate)
+            outputs_fresh[candidate.name] = str(candidate)
     if outputs:
-        merged_outputs.update(outputs)
+        outputs_fresh.update(outputs)
 
     inputs: Dict[str, object] = {}
     for label, stats in [("level1", level1), ("level2", level2)]:
@@ -242,11 +263,11 @@ def build_run_manifest(
             "rows_written": int(level2.get("rows_written", 0)),
             "skipped_rows": int(level2.get("skipped_rows", 0)),
         },
-        "outputs": merged_outputs,
+        "outputs": outputs_fresh,
     }
 
-    write_json(SETTINGS.run_manifest_path, manifest)
-    return manifest
+    write_json(SETTINGS.run_manifest_path, _redact_payload(manifest))
+    return _redact_payload(manifest)
 
 
 def create_output_samples(sample_rows: int = 50) -> Dict[str, object]:

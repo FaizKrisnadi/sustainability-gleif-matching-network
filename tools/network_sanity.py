@@ -43,39 +43,48 @@ def main() -> None:
     edges = edges.fillna("")
     nodes = nodes.fillna("")
 
+    edges_rows_total = int(len(edges))
     edges_dedup = edges.drop_duplicates()
+    n_exact_duplicate_rows = edges_rows_total - int(len(edges_dedup))
     pair_df = edges_dedup[["firm_i", "firm_j"]].copy()
     pair_df = pair_df[(pair_df["firm_i"] != "") & (pair_df["firm_j"] != "")]
 
+    # Edge orientation follows src/build_network.py and docs/data_dictionary.md:
+    # firm_i = child (GLEIF StartNode), firm_j = parent (GLEIF EndNode).
     edge_leis = set(pair_df["firm_i"]).union(set(pair_df["firm_j"]))
     nodes_lei_set = set(nodes["lei"])
     missing_node_info = sorted(edge_leis - nodes_lei_set)
 
-    created_nodes_in_network = False
-    if not NODES_IN_NETWORK_PATH.exists():
-        nodes_in_network = nodes[nodes["lei"].isin(edge_leis)].copy()
-        NODES_IN_NETWORK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        nodes_in_network.to_csv(NODES_IN_NETWORK_PATH, index=False)
-        created_nodes_in_network = True
-    else:
-        nodes_in_network = pd.read_csv(NODES_IN_NETWORK_PATH, dtype=str).fillna("")
+    # Regenerate unconditionally: a file left over from an earlier run must
+    # never be reported as current.
+    nodes_in_network = nodes[nodes["lei"].isin(edge_leis)].copy()
+    NODES_IN_NETWORK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    nodes_in_network.to_csv(NODES_IN_NETWORK_PATH, index=False)
+    nodes_in_network_regenerated = True
 
     NODES_IN_NETWORK_SAMPLE_PATH.parent.mkdir(parents=True, exist_ok=True)
     nodes_in_network.head(200).to_csv(NODES_IN_NETWORK_SAMPLE_PATH, index=False)
 
-    # Directed interpretation for sanity checks is explicitly fixed by requirement:
-    # treat firm_i as parent and firm_j as child.
     directed_pairs = pair_df.drop_duplicates(subset=["firm_i", "firm_j"])
-    out_degree_df = (
-        directed_pairs.groupby("firm_i", as_index=False)["firm_j"]
-        .nunique()
-        .rename(columns={"firm_i": "parent_lei", "firm_j": "out_degree"})
-    )
-    in_degree_df = (
+    # Parents: firm_j; count distinct children (firm_i) below each parent.
+    parents_df = (
         directed_pairs.groupby("firm_j", as_index=False)["firm_i"]
         .nunique()
-        .rename(columns={"firm_j": "child_lei", "firm_i": "in_degree"})
+        .rename(columns={"firm_j": "parent_lei", "firm_i": "children_count"})
     )
+    # Children: firm_i; count distinct parents (firm_j) above each child.
+    children_df = (
+        directed_pairs.groupby("firm_i", as_index=False)["firm_j"]
+        .nunique()
+        .rename(columns={"firm_i": "child_lei", "firm_j": "parents_count"})
+    )
+
+    edge_scope_counts: dict[str, int] = {}
+    if "edge_scope" in edges_dedup.columns:
+        scope_series = edges_dedup["edge_scope"].replace("", "unspecified")
+        edge_scope_counts = {str(k): int(v) for k, v in scope_series.value_counts().items()}
+
+    self_loops = int((pair_df["firm_i"] == pair_df["firm_j"]).sum())
 
     nonself = directed_pairs[directed_pairs["firm_i"] != directed_pairs["firm_j"]].copy()
     if len(nonself) > 0:
@@ -109,15 +118,18 @@ def main() -> None:
     stats = {
         "generated_at_utc": timestamp,
         "n_edges": int(len(edges_dedup)),
+        "n_edges_rows_read": edges_rows_total,
+        "n_exact_duplicate_rows": n_exact_duplicate_rows,
         "n_nodes_total": int(len(nodes)),
         "n_nodes_in_network": int(len(edge_leis)),
-        "n_self_loops": int((pair_df["firm_i"] == pair_df["firm_j"]).sum()),
+        "n_self_loops_in_edges": self_loops,
+        "edge_scope_counts": edge_scope_counts,
         "missing_node_info_count": int(len(missing_node_info)),
         "missing_node_info_example_leis": missing_node_info[:20],
-        "top_20_out_degree": _top_rows(out_degree_df, "out_degree", "parent_lei", n=20),
-        "top_20_in_degree": _top_rows(in_degree_df, "in_degree", "child_lei", n=20),
+        "top_20_parents_by_children": _top_rows(parents_df, "children_count", "parent_lei", n=20),
+        "top_20_children_by_parents": _top_rows(children_df, "parents_count", "child_lei", n=20),
         "undirected_degree_summary": degree_summary,
-        "nodes_in_network_file_created": created_nodes_in_network,
+        "nodes_in_network_regenerated": nodes_in_network_regenerated,
     }
 
     STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -130,34 +142,40 @@ def main() -> None:
     lines.append("## Metadata")
     lines.append(f"- Generated at (UTC): `{timestamp}`")
     lines.append("- Inputs: `data/processed/edges.csv`, `data/processed/nodes.csv`")
-    lines.append("- Directed assumption for sanity stats: treat `firm_i` as parent and `firm_j` as child.")
+    lines.append(
+        "- Edge orientation (per `src/build_network.py` / `docs/data_dictionary.md`): "
+        "`firm_i` = child (GLEIF StartNode), `firm_j` = parent (GLEIF EndNode)."
+    )
     lines.append("")
     lines.append("## Summary Metrics")
-    lines.append(f"- n_edges (exact duplicates dropped): `{stats['n_edges']}`")
+    lines.append(f"- n_edges (exact duplicate rows dropped): `{stats['n_edges']}`")
+    lines.append(f"- n_edges_rows_read: `{stats['n_edges_rows_read']}`")
+    lines.append(f"- n_exact_duplicate_rows: `{stats['n_exact_duplicate_rows']}`")
     lines.append(f"- n_nodes_total (`nodes.csv`): `{stats['n_nodes_total']}`")
     lines.append(f"- n_nodes_in_network (unique LEIs in edges): `{stats['n_nodes_in_network']}`")
-    lines.append(f"- n_self_loops (`firm_i == firm_j`): `{stats['n_self_loops']}`")
+    lines.append(f"- n_self_loops_in_edges (firm_i == firm_j): `{stats['n_self_loops_in_edges']}`")
     lines.append(f"- missing_node_info_count (edge LEIs absent from `nodes.csv`): `{stats['missing_node_info_count']}`")
-    lines.append(
-        f"- nodes_in_network_file_created (this run): `{str(stats['nodes_in_network_file_created']).lower()}`"
-    )
+    lines.append(f"- nodes_in_network_regenerated (this run): `true`")
+    if edge_scope_counts:
+        scope_text = ", ".join(f"`{k}: {v}`" for k, v in sorted(edge_scope_counts.items()))
+        lines.append(f"- edge_scope counts: {scope_text}")
     lines.append("")
     lines.append("## Undirected Degree Summary")
     lines.append(f"- min: `{degree_summary['min']}`")
     lines.append(f"- median: `{degree_summary['median']}`")
     lines.append(f"- max: `{degree_summary['max']}`")
     lines.append("")
-    lines.append("## Top 20 Out-Degree (firm_i as parent)")
-    lines.append("| parent_lei | out_degree |")
+    lines.append("## Top 20 Parents (firm_j, by distinct children firm_i)")
+    lines.append("| parent_lei | children_count |")
     lines.append("|---|---:|")
-    for row in stats["top_20_out_degree"]:
-        lines.append(f"| {row['parent_lei']} | {row['out_degree']} |")
+    for row in stats["top_20_parents_by_children"]:
+        lines.append(f"| {row['parent_lei']} | {row['children_count']} |")
     lines.append("")
-    lines.append("## Top 20 In-Degree (firm_j as child)")
-    lines.append("| child_lei | in_degree |")
+    lines.append("## Top 20 Children (firm_i, by distinct parents firm_j)")
+    lines.append("| child_lei | parents_count |")
     lines.append("|---|---:|")
-    for row in stats["top_20_in_degree"]:
-        lines.append(f"| {row['child_lei']} | {row['in_degree']} |")
+    for row in stats["top_20_children_by_parents"]:
+        lines.append(f"| {row['child_lei']} | {row['parents_count']} |")
     lines.append("")
 
     REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")

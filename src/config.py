@@ -48,6 +48,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "unmatched_threshold": 0.0,
         "top_k_candidates": 3,
         "max_block_candidates": 50,
+        "require_both_scorers_for_auto": True,
+        "require_country_agreement": True,
+    },
+    "edges": {
+        "require_active_status": True,
+        "drop_self_loops": True,
+        "drop_invalid_lei": True,
+        "drop_duplicate_edges": True,
     },
     "blocking": {
         "use_country": True,
@@ -136,6 +144,13 @@ class Settings:
     unmatched_threshold: float
     top_k_candidates: int
     max_block_candidates: int
+    require_both_scorers_for_auto: bool
+    require_country_agreement: bool
+
+    edges_require_active_status: bool
+    edges_drop_self_loops: bool
+    edges_drop_invalid_lei: bool
+    edges_drop_duplicate_edges: bool
 
     block_on_country: bool
     block_on_first_token: bool
@@ -167,6 +182,7 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
     matching = cfg["matching"]
     blocking = cfg["blocking"]
     parsing = cfg["parsing"]
+    edges_cfg = cfg.get("edges", {})
 
     def path_required(key: str) -> Path:
         resolved = _resolve_path(str(paths[key]), project_root)
@@ -208,6 +224,12 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
         unmatched_threshold=float(matching["unmatched_threshold"]),
         top_k_candidates=int(matching["top_k_candidates"]),
         max_block_candidates=int(matching["max_block_candidates"]),
+        require_both_scorers_for_auto=bool(matching.get("require_both_scorers_for_auto", True)),
+        require_country_agreement=bool(matching.get("require_country_agreement", True)),
+        edges_require_active_status=bool(edges_cfg.get("require_active_status", True)),
+        edges_drop_self_loops=bool(edges_cfg.get("drop_self_loops", True)),
+        edges_drop_invalid_lei=bool(edges_cfg.get("drop_invalid_lei", True)),
+        edges_drop_duplicate_edges=bool(edges_cfg.get("drop_duplicate_edges", True)),
         block_on_country=bool(blocking["use_country"]),
         block_on_first_token=bool(blocking["use_first_token"]),
         block_on_first_char=bool(blocking["use_first_char"]),

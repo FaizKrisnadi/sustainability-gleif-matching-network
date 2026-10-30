@@ -38,6 +38,24 @@ matching:
   unmatched_threshold: 0.0
   top_k_candidates: 3
   max_block_candidates: 50
+  # Auto acceptance requires both token_sort_ratio and token_set_ratio to
+  # reach the auto threshold (token_set_ratio alone returns 100 for any
+  # token-subset name pair, which produced score-100 false merges).
+  require_both_scorers_for_auto: true
+  # Demote auto matches to review when source and candidate normalize to
+  # different ISO-2 countries; unknown countries on either side do not demote.
+  require_country_agreement: true
+
+# Ownership-edge hygiene applied by build-network.
+edges:
+  # Keep only relationship_status == ACTIVE records from the Level 2 table.
+  require_active_status: true
+  # Drop edges where child == parent.
+  drop_self_loops: true
+  # Drop edges whose endpoint LEIs fail the ISO 17442 checksum.
+  drop_invalid_lei: true
+  # Drop exact duplicate edge rows. All drops are counted in the run summary.
+  drop_duplicate_edges: true
 
 blocking:
   use_country: true

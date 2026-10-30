@@ -21,11 +21,14 @@
 
 ## 5) Matching
 - Clean names consistently between source and GLEIF entity master.
-- Block candidates by configured keys (country/first token/first char).
-- Score with RapidFuzz and classify into `auto` / `review` / `unmatched`.
+- Normalize countries to ISO-2 on both sides (`src/countries.py`).
+- Resolve exact cleaned-name matches against a full-table index (independent of blocking/truncation); disambiguate by country.
+- Block fuzzy candidates by configured keys (country/first token/first char); truncation applies only to the fuzzy scan.
+- Score with RapidFuzz and classify with strict auto rules (both scorers >= auto threshold, country agreement, no ties) into `auto` / `review` / `unmatched`; demoted pairs keep a `demotion_reason`.
 
 ## 6) Network build
-- Convert Level 2 relationships into `edges.csv`.
+- Convert Level 2 relationships into `edges.csv` keeping only ACTIVE relationships, with an `edge_scope` column distinguishing `direct` (`IS_DIRECTLY_CONSOLIDATED_BY`) from `ultimate` (`IS_ULTIMATELY_CONSOLIDATED_BY`).
+- Drop self-loops, exact duplicate rows, and edges failing the LEI checksum; every drop is counted in the run summary.
 - Build `nodes.csv` from Level 1 entities with relationship membership flags.
 
 ## 7) Audit artifacts

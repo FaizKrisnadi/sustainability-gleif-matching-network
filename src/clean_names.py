@@ -20,6 +20,8 @@ LEGAL_SUFFIX_PATTERNS: List[Tuple[str, ...]] = [
     ("llp",),
     ("gmbh",),
     ("ag",),
+    ("ab",),
+    ("ab", "publ"),
     ("nv",),
     ("bv",),
     ("sa",),
@@ -33,7 +35,6 @@ LEGAL_SUFFIX_PATTERNS: List[Tuple[str, ...]] = [
 
 
 WHITESPACE_RE = re.compile(r"\s+")
-NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]")
 
 
 def normalize_unicode(text: str) -> str:
@@ -42,11 +43,27 @@ def normalize_unicode(text: str) -> str:
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
+def _keep_name_characters(text: str) -> str:
+    # Keep letters and digits from any script so non-Latin legal names
+    # (CJK, Cyrillic, ...) keep a usable clean key, while punctuation and
+    # symbols collapse to spaces. ASCII-only filtering used to delete
+    # characters such as Polish "Ł" and whole non-Latin names outright.
+    out: List[str] = []
+    for ch in text:
+        if ch.isspace():
+            out.append(" ")
+        elif unicodedata.category(ch)[0] in ("L", "N"):
+            out.append(ch)
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
 def normalize_name(text: str) -> str:
     if text is None:
         return ""
     value = normalize_unicode(str(text)).lower().replace("&", " and ")
-    value = NON_ALNUM_RE.sub(" ", value)
+    value = _keep_name_characters(value)
     value = WHITESPACE_RE.sub(" ", value).strip()
     return value
 
@@ -62,6 +79,7 @@ def strip_legal_suffixes(clean_text: str) -> str:
     # Remove only a small, explicit set to avoid over-stripping.
     while tokens and tokens[0] in {"pt"}:
         tokens = tokens[1:]
+
 
     # Repeatedly remove recognized legal suffix token patterns at the end.
     while changed and tokens:

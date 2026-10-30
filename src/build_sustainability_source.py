@@ -128,6 +128,7 @@ def _dedupe(df: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
 def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag: str, initiative_name: str) -> Dict[str, object]:
     matched = 0
     added = 0
+    rows_flagged = 0
 
     for row in incoming.itertuples(index=False):
         clean = str(row.source_name_clean).strip()
@@ -143,7 +144,14 @@ def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag:
 
         if mask.any():
             matched += 1
-            unified.loc[mask, initiative_flag] = 1
+            # Flag exactly one row. Initiative membership is company-level:
+            # several unified rows can share a cleaned name across countries,
+            # and flagging all of them over-claims membership (e.g. a RE100
+            # entry named "Acme" would flag both Acme US and Acme Brasil).
+            # Keep-first mirrors _dedupe(subset=..., keep="first").
+            flag_pos = int(mask.values.argmax())
+            unified.iloc[flag_pos, unified.columns.get_loc(initiative_flag)] = 1
+            rows_flagged += 1
         else:
             added += 1
             new_row = {
@@ -166,6 +174,7 @@ def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag:
 
     return {
         "matched_to_existing_rows": matched,
+        "rows_flagged": rows_flagged,
         "added_outside_sbti": added,
         "rows_after_merge": int(len(unified)),
         "dataframe": unified,

@@ -1,5 +1,7 @@
 # Network Sanity Checks
 
+> **Note:** this report documents the **pre-fix** 2026-02-27 run. Its direction labels ("firm_i as parent") contradicted `src/build_network.py` and `docs/data_dictionary.md` (firm_i is the child, firm_j the parent); `tools/network_sanity.py` now emits corrected tables (`Top 20 Parents (firm_j)`, `Top 20 Children (firm_i)`) and always regenerates `nodes_in_network.csv`. Re-run `make network-sanity` after the next pipeline run to replace this content.
+
 ## Metadata
 - Generated at (UTC): `2026-02-27T17:40:10Z`
 - Inputs: `data/processed/edges.csv`, `data/processed/nodes.csv`

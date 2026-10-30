@@ -14,6 +14,7 @@ except Exception:  # pragma: no cover
 
 from .clean_names import clean_legal_name
 from .config import SETTINGS
+from .countries import normalize_country
 from .io_utils import write_json
 
 
@@ -24,6 +25,15 @@ class MatchThresholds:
     unmatched: float = SETTINGS.unmatched_threshold
 
 
+@dataclass(frozen=True)
+class MatchPolicy:
+    auto: float = SETTINGS.auto_match_threshold
+    review: float = SETTINGS.review_match_threshold
+    unmatched: float = SETTINGS.unmatched_threshold
+    require_both_scorers_for_auto: bool = SETTINGS.require_both_scorers_for_auto
+    require_country_agreement: bool = SETTINGS.require_country_agreement
+
+
 def classify_match_status(score: Optional[float], thresholds: MatchThresholds = MatchThresholds()) -> str:
     if score is None:
         return "unmatched"
@@ -32,6 +42,49 @@ def classify_match_status(score: Optional[float], thresholds: MatchThresholds = 
     if score >= thresholds.review:
         return "review"
     return "unmatched"
+
+
+def classify_match(
+    s_sort: float,
+    s_set: float,
+    combined: float,
+    source_country_iso: str,
+    candidate_country_iso: str,
+    policy: MatchPolicy = MatchPolicy(),
+    tied_candidates: bool = False,
+) -> Tuple[str, str]:
+    """Classify one source/candidate pair, returning (status, demotion_reason).
+
+    Auto acceptance is strict:
+    - combined score must reach the auto threshold, AND
+    - when ``require_both_scorers_for_auto`` is set, both token_sort_ratio and
+      token_set_ratio must reach it (token_set_ratio returns 100 whenever one
+      cleaned name is a token-subset of the other, which otherwise produces
+      score-100 false merges), AND
+    - when ``require_country_agreement`` is set, the two ISO country codes must
+      agree whenever both are known; unknown countries on either side do not
+      demote.
+    Demoted pairs stay in ``review`` with the reason recorded.
+    """
+    if combined < policy.review:
+        return "unmatched", ""
+    if combined >= policy.auto:
+        reasons: List[str] = []
+        if policy.require_both_scorers_for_auto and (s_sort < policy.auto or s_set < policy.auto):
+            reasons.append("subset_only" if s_set >= policy.auto else "sort_only")
+        if (
+            policy.require_country_agreement
+            and source_country_iso
+            and candidate_country_iso
+            and source_country_iso != candidate_country_iso
+        ):
+            reasons.append("country_mismatch")
+        if tied_candidates:
+            reasons.append("tied_candidates")
+        if not reasons:
+            return "auto", ""
+        return "review", ";".join(reasons)
+    return "review", "below_auto_threshold"
 
 
 def ensure_sustainability_template(template_path: Path) -> None:
@@ -68,7 +121,7 @@ def _read_entities_for_matching() -> pd.DataFrame:
         df[c] = df[c].fillna("").astype(str)
 
     df = df[df["lei"].str.strip() != ""].copy().reset_index(drop=True)
-    df["country_norm"] = df["country"].str.upper().str.strip()
+    df["country_norm"] = df["country"].map(normalize_country)
     df["first_char"] = df["legal_name_clean"].str[:1]
     df["first_token"] = df["legal_name_clean"].str.split().str[0].fillna("")
     return df
@@ -154,6 +207,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                 "match_method",
                 "match_status",
                 "blocking_keys",
+                "demotion_reason",
                 "notes",
             ]
         ).to_csv(crosswalk_out, index=False)
@@ -168,6 +222,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                 "token_set_ratio",
                 "combined_score",
                 "blocking_keys",
+                "demotion_reason",
             ]
         ).to_csv(review_out, index=False)
         write_json(diagnostics_out, diagnostics)
@@ -180,7 +235,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
         raise ValueError(f"Source file missing required columns: {missing}")
 
     src["source_name_clean"] = src["source_name"].map(clean_legal_name)
-    src["source_country_norm"] = src["source_country"].str.upper().str.strip()
+    src["source_country_norm"] = src["source_country"].map(normalize_country)
     src["first_char"] = src["source_name_clean"].str[:1]
     src["first_token"] = src["source_name_clean"].str.split().str[0].fillna("")
 
@@ -189,6 +244,14 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
     leis = entities["lei"].tolist()
     legal_names = entities["legal_name"].tolist()
     clean_names = entities["legal_name_clean"].tolist()
+    entity_countries = entities["country_norm"].tolist()
+
+    # Full-table exact index: exact cleaned-name hits must not depend on which
+    # slice of a blocked candidate list survives the max_block_candidates cut.
+    exact_index: Dict[str, List[int]] = {}
+    for idx, clean_name in enumerate(clean_names):
+        if clean_name:
+            exact_index.setdefault(clean_name, []).append(idx)
 
     idx_country_token = _build_index_map(entities, ["country_norm", "first_token"])
     idx_country_char = _build_index_map(entities, ["country_norm", "first_char"])
@@ -199,6 +262,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
 
     max_candidates = SETTINGS.max_block_candidates
     top_k = SETTINGS.top_k_candidates
+    policy = MatchPolicy()
 
     crosswalk_rows: List[Dict[str, object]] = []
     review_rows: List[Dict[str, object]] = []
@@ -225,36 +289,66 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                     "match_method": "none",
                     "match_status": "unmatched",
                     "blocking_keys": blocking_keys,
+                    "demotion_reason": "",
                     "notes": "Empty cleaned source name",
                 }
             )
             continue
 
         idx_candidates: List[int] = []
+        block_used = "none"
 
         if SETTINGS.block_on_country and SETTINGS.block_on_first_token and source_country and first_token:
             idx_candidates = idx_country_token.get((source_country, first_token), [])
+            if idx_candidates:
+                block_used = "country+first_token"
         if not idx_candidates and SETTINGS.block_on_country and SETTINGS.block_on_first_char and source_country and first_char:
             idx_candidates = idx_country_char.get((source_country, first_char), [])
+            if idx_candidates:
+                block_used = "country+first_char"
         if not idx_candidates and SETTINGS.block_on_first_token and first_token:
             idx_candidates = idx_token.get((first_token,), [])
+            if idx_candidates:
+                block_used = "first_token"
         if not idx_candidates and SETTINGS.block_on_first_char and first_char:
             idx_candidates = idx_char.get((first_char,), [])
+            if idx_candidates:
+                block_used = "first_char"
         if not idx_candidates and SETTINGS.block_on_country and source_country:
             idx_candidates = idx_country.get((source_country,), [])
+            if idx_candidates:
+                block_used = "country"
         if not idx_candidates:
             idx_candidates = all_indices
+            block_used = "all"
 
-        if len(idx_candidates) > max_candidates:
-            idx_candidates = idx_candidates[:max_candidates]
+        blocking_keys = f"{blocking_keys}|block_used={block_used}"
 
-        exact_idx = None
-        for idx in idx_candidates:
-            if clean_names[idx] == source_clean:
-                exact_idx = idx
-                break
+        # Exact cleaned-name hits are resolved against the full entity table
+        # so the blocked/truncated candidate slice cannot hide the true match.
+        source_country_iso = source_country
+        exact_hits = exact_index.get(source_clean, [])
+        if exact_hits:
+            agreeing = [
+                idx
+                for idx in exact_hits
+                if not source_country_iso or entity_countries[idx] == source_country_iso
+            ]
+            distinct_agreeing_leis = {leis[idx] for idx in agreeing}
+            if len(agreeing) == 1 or len(distinct_agreeing_leis) == 1:
+                exact_idx = agreeing[0]
+                status, demotion_reason = "auto", ""
+            elif agreeing:
+                # Several distinct entities share the cleaned name in-country;
+                # cleaned names alone cannot disambiguate them.
+                exact_idx = agreeing[0]
+                status, demotion_reason = "review", "ambiguous_exact"
+            else:
+                # Exact cleaned-name hits exist, but every candidate is in a
+                # different known country than the source row.
+                exact_idx = exact_hits[0]
+                status, demotion_reason = "review", "country_mismatch"
 
-        if exact_idx is not None:
             crosswalk_rows.append(
                 {
                     "source_id": row.source_id,
@@ -266,12 +360,34 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                     "match_score": 100.0,
                     "score_type": "exact",
                     "match_method": "exact",
-                    "match_status": "auto",
+                    "match_status": status,
                     "blocking_keys": blocking_keys,
+                    "demotion_reason": demotion_reason,
                     "notes": "Exact match on cleaned names",
                 }
             )
+            if status == "review":
+                for idx in (agreeing or exact_hits)[:top_k]:
+                    review_rows.append(
+                        {
+                            "source_id": row.source_id,
+                            "source_name_raw": row.source_name,
+                            "candidate_lei": leis[idx],
+                            "candidate_legal_name": legal_names[idx],
+                            "candidate_legal_name_clean": clean_names[idx],
+                            "token_sort_ratio": "",
+                            "token_set_ratio": "",
+                            "combined_score": 100.0,
+                            "blocking_keys": blocking_keys,
+                            "demotion_reason": demotion_reason,
+                        }
+                    )
             continue
+
+        # Truncation applies only to the fuzzy scan; exact matching above
+        # already covered the full entity table.
+        if len(idx_candidates) > max_candidates:
+            idx_candidates = idx_candidates[:max_candidates]
 
         top = _top_candidates_from_indices(
             source_clean=source_clean,
@@ -282,7 +398,19 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
 
         if top:
             best_combined, best_sort, best_set, best_idx = top[0]
-            status = classify_match_status(best_combined)
+            tied_candidates = any(
+                combined == best_combined and leis[idx] != leis[best_idx]
+                for combined, _, _, idx in top[1:]
+            )
+            status, demotion_reason = classify_match(
+                best_sort,
+                best_set,
+                best_combined,
+                source_country_iso,
+                entity_countries[best_idx],
+                policy=policy,
+                tied_candidates=tied_candidates,
+            )
             crosswalk_rows.append(
                 {
                     "source_id": row.source_id,
@@ -296,6 +424,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                     "match_method": "fuzzy",
                     "match_status": status,
                     "blocking_keys": blocking_keys,
+                    "demotion_reason": demotion_reason,
                     "notes": "Top candidate by max(token_sort_ratio, token_set_ratio)",
                 }
             )
@@ -313,6 +442,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                             "token_set_ratio": s_set,
                             "combined_score": combined,
                             "blocking_keys": blocking_keys,
+                            "demotion_reason": demotion_reason,
                         }
                     )
         else:
@@ -329,6 +459,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
                     "match_method": "none",
                     "match_status": "unmatched",
                     "blocking_keys": blocking_keys,
+                    "demotion_reason": "",
                     "notes": "No candidates after blocking",
                 }
             )
@@ -344,6 +475,13 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
     n_auto = int((crosswalk["match_status"] == "auto").sum()) if n_source else 0
     n_review = int((crosswalk["match_status"] == "review").sum()) if n_source else 0
     n_unmatched = int((crosswalk["match_status"] == "unmatched").sum()) if n_source else 0
+
+    demotion_reason_counter: Dict[str, int] = {}
+    if n_source and "demotion_reason" in crosswalk.columns:
+        for reason in crosswalk["demotion_reason"].fillna(""):
+            text = str(reason).strip()
+            if text:
+                demotion_reason_counter[text] = demotion_reason_counter.get(text, 0) + 1
 
     score_series = pd.to_numeric(crosswalk["match_score"], errors="coerce")
 
@@ -372,6 +510,7 @@ def run_matching(source_input: Optional[Path] = None) -> Dict[str, object]:
             "review": SETTINGS.review_match_threshold,
             "unmatched": SETTINGS.unmatched_threshold,
         },
+        "demotion_reasons": demotion_reason_counter,
         "outputs": {
             "crosswalk_csv": str(crosswalk_out),
             "review_csv": str(review_out),

@@ -161,10 +161,18 @@ class Settings:
 
 def load_settings(config_path: Optional[Path] = None) -> Settings:
     project_root = Path(__file__).resolve().parents[1]
-    explicit_path = config_path
+    explicit_path = Path(config_path).expanduser() if config_path is not None else None
     if explicit_path is None:
         env_path = os.getenv("SGMN_CONFIG_PATH", "").strip()
         explicit_path = Path(env_path).expanduser() if env_path else None
+
+    if explicit_path is not None and not explicit_path.is_absolute() and not explicit_path.exists():
+        alt = project_root / explicit_path
+        if alt.exists():
+            explicit_path = alt
+
+    if explicit_path is not None and not explicit_path.exists():
+        raise FileNotFoundError(f"Explicit config file not found: {explicit_path}")
 
     default_path = project_root / "config.yaml"
     candidate = explicit_path or (default_path if default_path.exists() else None)

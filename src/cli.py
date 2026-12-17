@@ -122,6 +122,7 @@ def cmd_build_network(args: argparse.Namespace) -> Dict[str, object]:
     return {
         "nodes_rows": network_stats.get("nodes_rows", 0),
         "edges_rows": network_stats.get("edges_rows", 0),
+        "edges_dropped": network_stats.get("edges_dropped", {}),
         "output_nodes": network_stats.get("outputs", {}).get("nodes_csv", ""),
         "output_edges": network_stats.get("outputs", {}).get("edges_csv", ""),
         "duplicate_edges": quality.get("checks", {}).get("duplicate_edges", 0),
@@ -149,6 +150,7 @@ def cmd_run_all(args: argparse.Namespace) -> Dict[str, object]:
         "level2_rows_written": level2.get("rows_written", 0),
         "nodes_rows": network_stats.get("nodes_rows", 0),
         "edges_rows": network_stats.get("edges_rows", 0),
+        "edges_dropped": network_stats.get("edges_dropped", {}),
         "sustainability_source_rows": source_build.get("row_counts", {}).get("final_rows", 0),
         "match_n_source": match_stats.get("n_source", 0),
         "match_n_auto": match_stats.get("n_auto", 0),
@@ -166,32 +168,32 @@ def _run_tool_script(script_name: str) -> None:
     script_path = repo_root / "tools" / script_name
     if not script_path.exists():
         raise FileNotFoundError(f"Missing tool script: {script_path}")
-    subprocess.run([sys.executable, str(script_path)], check=True)
+    subprocess.run([sys.executable, str(script_path)], cwd=repo_root, check=True)
 
 
 def cmd_sample_matching_eval(args: argparse.Namespace) -> Dict[str, object]:
     _run_tool_script("sample_matching_eval.py")
     return {
-        "sample_auto_csv": "data/samples/matching_eval_sample_auto.csv",
-        "sample_review_csv": "data/samples/matching_eval_sample_review.csv",
-        "sample_unmatched_csv": "data/samples/matching_eval_sample_unmatched.csv",
-        "labels_template_csv": "data/samples/matching_eval_labels_template.csv",
+        "sample_auto_csv": str(SETTINGS.samples_dir / "matching_eval_sample_auto.csv"),
+        "sample_review_csv": str(SETTINGS.samples_dir / "matching_eval_sample_review.csv"),
+        "sample_unmatched_csv": str(SETTINGS.samples_dir / "matching_eval_sample_unmatched.csv"),
+        "labels_template_csv": str(SETTINGS.samples_dir / "matching_eval_labels_template.csv"),
     }
 
 
 def cmd_matching_eval_report(args: argparse.Namespace) -> Dict[str, object]:
     _run_tool_script("generate_matching_eval_report.py")
     return {
-        "report_markdown": "docs/matching_eval.md",
-        "metrics_json": "data/samples/matching_eval_metrics.json",
+        "report_markdown": str(SETTINGS.project_root / "docs" / "matching_eval.md"),
+        "metrics_json": str(SETTINGS.samples_dir / "matching_eval_metrics.json"),
     }
 
 
 def cmd_network_sanity(args: argparse.Namespace) -> Dict[str, object]:
     _run_tool_script("network_sanity.py")
     return {
-        "report_markdown": "docs/network_sanity.md",
-        "stats_json": "data/samples/network_stats.json",
+        "report_markdown": str(SETTINGS.project_root / "docs" / "network_sanity.md"),
+        "stats_json": str(SETTINGS.samples_dir / "network_stats.json"),
     }
 
 

@@ -10,7 +10,18 @@ import pandas as pd
 
 from .clean_names import clean_legal_name
 from .config import SETTINGS
+from .countries import normalize_country
 from .io_utils import ensure_dirs, write_json
+
+
+def _normalize_source_country(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    iso2 = normalize_country(text)
+    return iso2 if iso2 else text.lower()
 
 
 def _std_col(name: str) -> str:
@@ -100,7 +111,7 @@ def _build_source_frame(
     out[default_initiative_flag] = 1
 
     out = out[out["source_name_raw"].str.strip() != ""].copy()
-    out["source_country_norm"] = out["source_country"].str.strip().str.lower()
+    out["source_country_norm"] = out["source_country"].map(_normalize_source_country)
 
     diag = {
         "raw_columns": raw_cols,
@@ -126,9 +137,21 @@ def _dedupe(df: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
 
 
 def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag: str, initiative_name: str) -> Dict[str, object]:
+    unified = unified.reset_index(drop=True).copy()
     matched = 0
     added = 0
     rows_flagged = 0
+
+    flag_col_idx = unified.columns.get_loc(initiative_flag)
+    existing_names = unified["source_name_clean"].fillna("").astype(str).str.strip().tolist()
+    existing_countries = unified["source_country_norm"].fillna("").astype(str).str.strip().tolist()
+
+    by_name: Dict[str, List[int]] = {}
+    for pos, name in enumerate(existing_names):
+        if name:
+            by_name.setdefault(name, []).append(pos)
+
+    new_rows: List[Dict[str, object]] = []
 
     for row in incoming.itertuples(index=False):
         clean = str(row.source_name_clean).strip()
@@ -136,27 +159,38 @@ def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag:
             continue
 
         country_norm = str(row.source_country_norm).strip()
-        mask = unified["source_name_clean"] == clean
-        if country_norm:
-            strict = mask & (unified["source_country_norm"] == country_norm)
-            if strict.any():
-                mask = strict
+        positions = by_name.get(clean, [])
 
-        if mask.any():
+        target_pos: Optional[int] = None
+        if positions:
+            if country_norm:
+                for pos in positions:
+                    if existing_countries[pos] == country_norm:
+                        target_pos = pos
+                        break
+                if target_pos is None:
+                    # Fall back to name-only match only when the existing row has
+                    # an unknown/empty country; never cross-contaminate distinct
+                    # known countries.
+                    for pos in positions:
+                        if existing_countries[pos] == "":
+                            target_pos = pos
+                            break
+            else:
+                # Incoming row has no country: flag at most one row (keep-first,
+                # mirroring _dedupe(subset=..., keep="first")).
+                target_pos = positions[0]
+
+        if target_pos is not None:
             matched += 1
-            # Flag exactly one row. Initiative membership is company-level:
-            # several unified rows can share a cleaned name across countries,
-            # and flagging all of them over-claims membership (e.g. a RE100
-            # entry named "Acme" would flag both Acme US and Acme Brasil).
-            # Keep-first mirrors _dedupe(subset=..., keep="first").
-            flag_pos = int(mask.values.argmax())
-            unified.iloc[flag_pos, unified.columns.get_loc(initiative_flag)] = 1
+            unified.iloc[target_pos, flag_col_idx] = 1
             rows_flagged += 1
         else:
             added += 1
+            source_name = getattr(row, "source_name", row.source_name_raw)
             new_row = {
                 "source_name_raw": row.source_name_raw,
-                "source_name": row.source_name,
+                "source_name": source_name,
                 "source_name_clean": clean,
                 "source_country": row.source_country,
                 "source_country_norm": country_norm,
@@ -170,7 +204,10 @@ def _merge_flags(unified: pd.DataFrame, incoming: pd.DataFrame, initiative_flag:
                 "source_accessed_date": row.source_accessed_date,
             }
             new_row[initiative_flag] = 1
-            unified = pd.concat([unified, pd.DataFrame([new_row])], ignore_index=True)
+            new_rows.append(new_row)
+
+    if new_rows:
+        unified = pd.concat([unified, pd.DataFrame(new_rows)], ignore_index=True)
 
     return {
         "matched_to_existing_rows": matched,

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Dict, Optional
 
 import pandas as pd
 
-EDGES_PATH = Path("data/processed/edges.csv")
-NODES_PATH = Path("data/processed/nodes.csv")
-NODES_IN_NETWORK_PATH = Path("data/processed/nodes_in_network.csv")
-NODES_IN_NETWORK_SAMPLE_PATH = Path("data/samples/nodes_in_network_sample.csv")
-STATS_PATH = Path("data/samples/network_stats.json")
-REPORT_PATH = Path("docs/network_sanity.md")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.config import Settings, load_settings
+from src.diagnostics import _redact_string
 
 
 def _top_rows(df: pd.DataFrame, value_col: str, key_col: str, n: int = 20) -> list[dict[str, object]]:
@@ -24,14 +26,32 @@ def _top_rows(df: pd.DataFrame, value_col: str, key_col: str, n: int = 20) -> li
     ]
 
 
-def main() -> None:
-    if not EDGES_PATH.exists():
-        raise FileNotFoundError(f"Missing required input: {EDGES_PATH}")
-    if not NODES_PATH.exists():
-        raise FileNotFoundError(f"Missing required input: {NODES_PATH}")
+def _display_path(path: Path, project_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(project_root.resolve()).as_posix()
+    except ValueError:
+        return _redact_string(path.as_posix())
 
-    edges = pd.read_csv(EDGES_PATH, dtype=str)
-    nodes = pd.read_csv(NODES_PATH, dtype=str)
+
+def run_network_sanity(
+    settings: Optional[Settings] = None,
+    report_path: Optional[Path] = None,
+) -> Dict[str, object]:
+    cfg = settings or load_settings()
+    edges_path = cfg.edges_csv_path
+    nodes_path = cfg.nodes_csv_path
+    nodes_in_network_path = cfg.processed_dir / "nodes_in_network.csv"
+    nodes_in_network_sample_path = cfg.samples_dir / "nodes_in_network_sample.csv"
+    stats_path = cfg.samples_dir / "network_stats.json"
+    out_report_path = report_path or (cfg.project_root / "docs" / "network_sanity.md")
+
+    if not edges_path.exists():
+        raise FileNotFoundError(f"Missing required input: {edges_path}")
+    if not nodes_path.exists():
+        raise FileNotFoundError(f"Missing required input: {nodes_path}")
+
+    edges = pd.read_csv(edges_path, dtype=str)
+    nodes = pd.read_csv(nodes_path, dtype=str)
 
     required_edge_cols = {"firm_i", "firm_j"}
     missing_edge_cols = sorted(required_edge_cols - set(edges.columns))
@@ -58,12 +78,12 @@ def main() -> None:
     # Regenerate unconditionally: a file left over from an earlier run must
     # never be reported as current.
     nodes_in_network = nodes[nodes["lei"].isin(edge_leis)].copy()
-    NODES_IN_NETWORK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    nodes_in_network.to_csv(NODES_IN_NETWORK_PATH, index=False)
+    nodes_in_network_path.parent.mkdir(parents=True, exist_ok=True)
+    nodes_in_network.to_csv(nodes_in_network_path, index=False)
     nodes_in_network_regenerated = True
 
-    NODES_IN_NETWORK_SAMPLE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    nodes_in_network.head(200).to_csv(NODES_IN_NETWORK_SAMPLE_PATH, index=False)
+    nodes_in_network_sample_path.parent.mkdir(parents=True, exist_ok=True)
+    nodes_in_network.head(200).to_csv(nodes_in_network_sample_path, index=False)
 
     directed_pairs = pair_df.drop_duplicates(subset=["firm_i", "firm_j"])
     # Parents: firm_j; count distinct children (firm_i) below each parent.
@@ -132,16 +152,19 @@ def main() -> None:
         "nodes_in_network_regenerated": nodes_in_network_regenerated,
     }
 
-    STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATS_PATH.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
+    out_report_path.parent.mkdir(parents=True, exist_ok=True)
+    stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+
+    edges_display = _display_path(edges_path, cfg.project_root)
+    nodes_display = _display_path(nodes_path, cfg.project_root)
 
     lines: list[str] = []
     lines.append("# Network Sanity Checks")
     lines.append("")
     lines.append("## Metadata")
     lines.append(f"- Generated at (UTC): `{timestamp}`")
-    lines.append("- Inputs: `data/processed/edges.csv`, `data/processed/nodes.csv`")
+    lines.append(f"- Inputs: `{edges_display}`, `{nodes_display}`")
     lines.append(
         "- Edge orientation (per `src/build_network.py` / `docs/data_dictionary.md`): "
         "`firm_i` = child (GLEIF StartNode), `firm_j` = parent (GLEIF EndNode)."
@@ -155,7 +178,7 @@ def main() -> None:
     lines.append(f"- n_nodes_in_network (unique LEIs in edges): `{stats['n_nodes_in_network']}`")
     lines.append(f"- n_self_loops_in_edges (firm_i == firm_j): `{stats['n_self_loops_in_edges']}`")
     lines.append(f"- missing_node_info_count (edge LEIs absent from `nodes.csv`): `{stats['missing_node_info_count']}`")
-    lines.append(f"- nodes_in_network_regenerated (this run): `true`")
+    lines.append("- nodes_in_network_regenerated (this run): `true`")
     if edge_scope_counts:
         scope_text = ", ".join(f"`{k}: {v}`" for k, v in sorted(edge_scope_counts.items()))
         lines.append(f"- edge_scope counts: {scope_text}")
@@ -178,11 +201,16 @@ def main() -> None:
         lines.append(f"| {row['child_lei']} | {row['parents_count']} |")
     lines.append("")
 
-    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    out_report_path.write_text("\n".join(lines), encoding="utf-8")
 
-    print(f"report={REPORT_PATH}")
-    print(f"stats={STATS_PATH}")
-    print(f"nodes_in_network_sample={NODES_IN_NETWORK_SAMPLE_PATH}")
+    print(f"report={out_report_path}")
+    print(f"stats={stats_path}")
+    print(f"nodes_in_network_sample={nodes_in_network_sample_path}")
+    return stats
+
+
+def main() -> None:
+    run_network_sanity()
 
 
 if __name__ == "__main__":

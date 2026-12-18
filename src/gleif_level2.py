@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import pandas as pd
-
 from .config import SETTINGS
 from .io_utils import (
+    ChunkedWriter,
+    build_parquet_schema,
     detect_file_type,
     ensure_dirs,
     extract_header_fields,
@@ -16,44 +15,6 @@ from .io_utils import (
     get_text,
     iter_xml_records,
 )
-
-try:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-except Exception:  # pragma: no cover
-    pa = None
-    pq = None
-
-
-@dataclass
-class ChunkedWriter:
-    csv_path: Path
-    parquet_path: Optional[Path]
-    columns: List[str]
-
-    def __post_init__(self) -> None:
-        self.csv_written = False
-        self.parquet_writer = None
-        self.parquet_enabled = self.parquet_path is not None and pa is not None and pq is not None
-
-    def write_rows(self, rows: List[Dict[str, object]]) -> None:
-        if not rows:
-            return
-
-        df = pd.DataFrame(rows).reindex(columns=self.columns)
-        mode = "w" if not self.csv_written else "a"
-        df.to_csv(self.csv_path, mode=mode, header=not self.csv_written, index=False)
-        self.csv_written = True
-
-        if self.parquet_enabled:
-            table = pa.Table.from_pandas(df, preserve_index=False)
-            if self.parquet_writer is None:
-                self.parquet_writer = pq.ParquetWriter(self.parquet_path, table.schema, compression="snappy")
-            self.parquet_writer.write_table(table)
-
-    def close(self) -> None:
-        if self.parquet_writer is not None:
-            self.parquet_writer.close()
 
 
 def resolve_level2_input(explicit_path: Optional[Path] = None) -> Optional[Path]:
@@ -106,10 +67,16 @@ def preprocess_level2(input_path: Optional[Path] = None) -> Dict[str, object]:
         "source_file",
     ]
 
-    header = extract_header_fields(resolved, "Header")
+    header = extract_header_fields(resolved, "Header", stop_at_tags=("RelationshipRecord",))
     source_snapshot_date = header.get("ContentDate")
 
-    writer = ChunkedWriter(SETTINGS.level2_csv_path, SETTINGS.level2_parquet_path, columns)
+    parquet_schema = build_parquet_schema(columns, int_columns=("row_id",))
+    writer = ChunkedWriter(
+        SETTINGS.level2_csv_path,
+        SETTINGS.level2_parquet_path,
+        columns,
+        parquet_schema=parquet_schema,
+    )
     chunk: List[Dict[str, object]] = []
 
     rows_seen = 0
@@ -144,22 +111,22 @@ def preprocess_level2(input_path: Optional[Path] = None) -> Dict[str, object]:
                     "source_file": resolved.name,
                 }
                 chunk.append(row)
-
-                if len(chunk) >= SETTINGS.write_chunk_size:
-                    writer.write_rows(chunk)
-                    rows_written += len(chunk)
-                    chunk = []
             except Exception as exc:
                 skipped_rows += 1
                 if len(parse_errors) < 10:
                     parse_errors.append(f"row {rows_seen}: {exc}")
+                continue
+
+            if len(chunk) >= SETTINGS.write_chunk_size:
+                writer.write_rows(chunk)
+                rows_written += len(chunk)
+                chunk = []
 
         if chunk:
             writer.write_rows(chunk)
             rows_written += len(chunk)
 
-        if not writer.csv_written:
-            pd.DataFrame(columns=columns).to_csv(SETTINGS.level2_csv_path, index=False)
+        writer.finalize_empty()
     finally:
         writer.close()
 
@@ -197,7 +164,7 @@ def parse_repex(input_path: Optional[Path] = None) -> Dict[str, object]:
         "source_file",
     ]
 
-    header = extract_header_fields(resolved, "Header")
+    header = extract_header_fields(resolved, "Header", stop_at_tags=("Exception",))
     source_snapshot_date = header.get("ContentDate")
 
     writer = ChunkedWriter(output_csv, None, columns)
@@ -221,19 +188,20 @@ def parse_repex(input_path: Optional[Path] = None) -> Dict[str, object]:
                     "source_file": resolved.name,
                 }
                 chunk.append(row)
-                if len(chunk) >= SETTINGS.write_chunk_size:
-                    writer.write_rows(chunk)
-                    rows_written += len(chunk)
-                    chunk = []
             except Exception:
                 skipped_rows += 1
+                continue
+
+            if len(chunk) >= SETTINGS.write_chunk_size:
+                writer.write_rows(chunk)
+                rows_written += len(chunk)
+                chunk = []
 
         if chunk:
             writer.write_rows(chunk)
             rows_written += len(chunk)
 
-        if not writer.csv_written:
-            pd.DataFrame(columns=columns).to_csv(output_csv, index=False)
+        writer.finalize_empty()
     finally:
         writer.close()
 

@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Dict, Optional
 
 import pandas as pd
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.config import Settings, load_settings
+from src.diagnostics import _redact_string
+
 SEED = 42
 TARGET_N = 100
-
-LABELS_PATH = Path("data/samples/matching_eval_labels.csv")
-TEMPLATE_PATH = Path("data/samples/matching_eval_labels_template.csv")
-REPORT_PATH = Path("docs/matching_eval.md")
-METRICS_PATH = Path("data/samples/matching_eval_metrics.json")
 
 GROUPS = ["auto", "review", "unmatched"]
 ALLOWED_LABELS = {"correct", "incorrect", "uncertain"}
@@ -25,13 +29,29 @@ def _clean_text(value: object) -> str:
     return str(value).strip()
 
 
-def main() -> None:
+def _display_path(path: Path, project_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(project_root.resolve()).as_posix()
+    except ValueError:
+        return _redact_string(path.as_posix())
+
+
+def run_generate_matching_eval_report(
+    settings: Optional[Settings] = None,
+    report_path: Optional[Path] = None,
+) -> Dict[str, object]:
+    cfg = settings or load_settings()
+    labels_path = cfg.samples_dir / "matching_eval_labels.csv"
+    template_path = cfg.samples_dir / "matching_eval_labels_template.csv"
+    metrics_path = cfg.samples_dir / "matching_eval_metrics.json"
+    out_report_path = report_path or (cfg.project_root / "docs" / "matching_eval.md")
+
     timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    if LABELS_PATH.exists():
-        labels_source = LABELS_PATH
+    if labels_path.exists():
+        labels_source = labels_path
     else:
-        labels_source = TEMPLATE_PATH
+        labels_source = template_path
 
     if not labels_source.exists():
         raise FileNotFoundError(
@@ -59,7 +79,7 @@ def main() -> None:
 
     non_blank = labels["label"] != ""
     valid_labeled = labels[labels["label"].isin(ALLOWED_LABELS)]
-    has_manual_labels = bool(non_blank.any() and len(valid_labeled) > 0 and LABELS_PATH.exists())
+    has_manual_labels = bool(non_blank.any() and len(valid_labeled) > 0 and labels_path.exists())
 
     pending_manual_labels = not has_manual_labels
 
@@ -94,11 +114,13 @@ def main() -> None:
         for note, count in note_counter.most_common(10)
     ]
 
+    labels_source_display = _display_path(labels_source, cfg.project_root)
+
     metrics = {
         "generated_at_utc": timestamp,
         "seed": SEED,
         "target_sample_size_per_group": TARGET_N,
-        "labels_source": str(labels_source).replace("\\", "/"),
+        "labels_source": labels_source_display,
         "pending_manual_labels": pending_manual_labels,
         "counts_by_group": counts_by_group,
         "auto_precision": auto_precision,
@@ -107,9 +129,9 @@ def main() -> None:
         "failure_notes_top": top_failure_notes,
     }
 
-    METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    METRICS_PATH.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    out_report_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
     status_line = "PENDING MANUAL LABELS" if pending_manual_labels else "READY"
     precision_text = (
@@ -125,7 +147,7 @@ def main() -> None:
     lines.append("")
     lines.append("## Metadata")
     lines.append(f"- Generated at (UTC): `{timestamp}`")
-    lines.append(f"- Labels source: `{labels_source.as_posix()}`")
+    lines.append(f"- Labels source: `{labels_source_display}`")
     lines.append(f"- Sampling design: seed=`{SEED}`, target size per group=`{TARGET_N}`")
     lines.append("")
     lines.append("## Label Counts By Group")
@@ -152,11 +174,16 @@ def main() -> None:
         lines.append("PENDING: no failure-pattern notes captured yet.")
     lines.append("")
 
-    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    out_report_path.write_text("\n".join(lines), encoding="utf-8")
 
-    print(f"report={REPORT_PATH}")
-    print(f"metrics={METRICS_PATH}")
+    print(f"report={out_report_path}")
+    print(f"metrics={metrics_path}")
     print(f"status={status_line}")
+    return metrics
+
+
+def main() -> None:
+    run_generate_matching_eval_report()
 
 
 if __name__ == "__main__":
